@@ -4,17 +4,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from pointnet2_ops import pointnet2_utils
+from pointnet2_ops.grouping_visualization import visualize_grouping_operation_interactive
 
 
-def build_shared_mlp(mlp_spec: List[int], bn: bool = True):
+def build_shared_mlp(mlp_spec: List[int], norm: str = "batch"):
     layers = []
     for i in range(1, len(mlp_spec)):
         layers.append(
-            nn.Conv2d(mlp_spec[i - 1], mlp_spec[i], kernel_size=1, bias=not bn)
+            nn.Conv2d(mlp_spec[i - 1], mlp_spec[i], kernel_size=1, bias=not norm == "batch")
         )
-        if bn:
+        if norm == "batch":
             layers.append(nn.BatchNorm2d(mlp_spec[i]))
-        layers.append(nn.ReLU(True))
+        elif norm == "group":
+            layers.append(nn.GroupNorm(num_groups=mlp_spec[i] // 16, num_channels=mlp_spec[i]))
+        layers.append(nn.ReLU())
 
     return nn.Sequential(*layers)
 
@@ -63,8 +66,13 @@ class _PointnetSAModuleBase(nn.Module):
                 xyz, new_xyz, features
             )  # (B, C, npoint, nsample)
 
+            # visualize_grouping_operation_interactive(xyz, new_xyz, new_features, save_path=f"grouping_operation.html")
+
             new_features = self.mlps[i](new_features)  # (B, mlp[-1], npoint, nsample)
-            new_features = F.max_pool2d(
+            # new_features = F.max_pool2d(
+            #     new_features, kernel_size=[1, new_features.size(3)]
+            # )  # (B, mlp[-1], npoint, 1)
+            new_features = F.avg_pool2d(
                 new_features, kernel_size=[1, new_features.size(3)]
             )  # (B, mlp[-1], npoint, 1)
             new_features = new_features.squeeze(-1)  # (B, mlp[-1], npoint)
@@ -91,7 +99,7 @@ class PointnetSAModuleMSG(_PointnetSAModuleBase):
         Use batchnorm
     """
 
-    def __init__(self, npoint, radii, nsamples, mlps, bn=True, use_xyz=True):
+    def __init__(self, npoint, radii, nsamples, mlps, norm="batch", use_xyz=True):
         # type: (PointnetSAModuleMSG, int, List[float], List[int], List[List[int]], bool, bool) -> None
         super(PointnetSAModuleMSG, self).__init__()
 
@@ -112,7 +120,7 @@ class PointnetSAModuleMSG(_PointnetSAModuleBase):
             if use_xyz:
                 mlp_spec[0] += 3
 
-            self.mlps.append(build_shared_mlp(mlp_spec, bn))
+            self.mlps.append(build_shared_mlp(mlp_spec, norm))
 
 
 class PointnetSAModule(PointnetSAModuleMSG):
@@ -133,7 +141,7 @@ class PointnetSAModule(PointnetSAModuleMSG):
     """
 
     def __init__(
-        self, mlp, npoint=None, radius=None, nsample=None, bn=True, use_xyz=True
+        self, mlp, npoint=None, radius=None, nsample=None, norm="batch", use_xyz=True
     ):
         # type: (PointnetSAModule, List[int], int, float, int, bool, bool) -> None
         super(PointnetSAModule, self).__init__(
@@ -141,7 +149,7 @@ class PointnetSAModule(PointnetSAModuleMSG):
             npoint=npoint,
             radii=[radius],
             nsamples=[nsample],
-            bn=bn,
+            norm=norm,
             use_xyz=use_xyz,
         )
 
@@ -153,14 +161,14 @@ class PointnetFPModule(nn.Module):
     ----------
     mlp : list
         Pointnet module parameters
-    bn : bool
-        Use batchnorm
+    norm : str
+        Use batchnorm or groupnorm
     """
 
-    def __init__(self, mlp, bn=True):
-        # type: (PointnetFPModule, List[int], bool) -> None
+    def __init__(self, mlp, norm="group"):
+        # type: (PointnetFPModule, List[int], str) -> None
         super(PointnetFPModule, self).__init__()
-        self.mlp = build_shared_mlp(mlp, bn=bn)
+        self.mlp = build_shared_mlp(mlp, norm=norm)
 
     def forward(self, unknown, known, unknow_feats, known_feats):
         # type: (PointnetFPModule, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor) -> torch.Tensor
